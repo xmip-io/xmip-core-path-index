@@ -3,7 +3,7 @@ name = "xmip-core-path-index"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
-repository = "https://github.com/IlleNilsson/xmip-core-path-index"
+repository = "https://github.com/xmip-io/xmip-core-path-index"
 description = "Index path technology: reads and writes one field of a delimited text Stream by record and field number, for promote, demote, route and process. A xmip-core-path technology."
 publish.workspace = true
 

@@ -22,6 +22,7 @@ use stream::Stream;
 use xcore::ScalarValue;
 
 /// The language `index`, splitting fields on one delimiter.
+#[derive(Debug)]
 pub struct IndexLanguage {
     delimiter: char,
 }
@@ -85,8 +86,7 @@ fn line_ranges(text: &str) -> impl Iterator<Item = Range<usize>> + '_ {
     text.split_inclusive('\n').map(move |line| {
         let begin = start;
         start += line.len();
-        let body = line.strip_suffix('\n').unwrap_or(line);
-        let body = body.strip_suffix('\r').unwrap_or(body);
+        let body = line.trim_suffix('\n').trim_suffix('\r');
         begin..begin + body.len()
     })
 }
@@ -177,28 +177,28 @@ mod tests {
         let content = Content::of(&orders);
         let read = |p: &str| compiled(p)?.read(&content);
         assert_eq!(
-            read("2").expect("reads"),
+            read("2").expect("the index should read"),
             Some(ScalarValue::Text("customer".into()))
         );
         assert_eq!(
-            read("2/3").expect("reads"),
+            read("2/3").expect("the index should read"),
             Some(ScalarValue::Text("15.00".into()))
         );
         assert_eq!(
-            read("3/2").expect("reads"),
+            read("3/2").expect("the index should read"),
             Some(ScalarValue::Text("PARTY-X".into()))
         );
-        assert_eq!(read("9/1").expect("reads"), None);
-        assert_eq!(read("1/9").expect("reads"), None);
+        assert_eq!(read("9/1").expect("the index should read"), None);
+        assert_eq!(read("1/9").expect("the index should read"), None);
         assert!(read("0/1").is_err());
         assert!(read("a/b").is_err());
         let semicolons = stream("a;b\n");
         assert_eq!(
             IndexLanguage::new(';')
                 .compile("2", &Namespaces::new())
-                .expect("compiles")
+                .expect("the index should compile")
                 .read(&Content::of(&semicolons))
-                .expect("reads"),
+                .expect("the index should read"),
             Some(ScalarValue::Text("b".into()))
         );
     }
@@ -208,15 +208,17 @@ mod tests {
         let mut rewriting = Rewriting::of(&stream(ORDERS), StreamId::new(2));
         let mut write =
             |p: &str, v: ScalarValue| compiled(p).and_then(|c| c.write(&mut rewriting, v));
-        write("2/3", ScalarValue::Decimal(16.5)).expect("writes");
-        write("3/5", ScalarValue::Text("late".into())).expect("appends");
-        write("1/1", ScalarValue::Null).expect("empties");
+        write("2/3", ScalarValue::Decimal(16.5)).expect("the index should write");
+        write("3/5", ScalarValue::Text("late".into()))
+            .expect("a field past the end should be appended");
+        write("1/1", ScalarValue::Null).expect("a Null should empty the field");
         assert!(write("9/1", ScalarValue::Null).is_err());
         assert!(write("1/1", ScalarValue::Text("a,b".into())).is_err());
         assert!(write("1/1", ScalarValue::Binary(vec![1])).is_err());
-        let out = rewriting.finish().expect("finishes");
+        let out = rewriting.finish().expect("the rewriting should finish");
         assert_eq!(out.id(), StreamId::new(2));
-        let text = std::str::from_utf8(out.load().expect("held")).expect("text");
+        let held = out.load().expect("the new Stream should be held");
+        let text = std::str::from_utf8(held).expect("the new Stream should be text");
         assert_eq!(
             text,
             ",customer,total\nA1,EXAMPLE,16.5\r\nA2,PARTY-X,0.99,,late\n"

@@ -1,4 +1,14 @@
 #![forbid(unsafe_code)]
+#![cfg_attr(
+    not(test),
+    warn(
+        clippy::arithmetic_side_effects,
+        clippy::indexing_slicing,
+        reason = "reads the content a Party sent: a length or offset that does not fit is \
+                  refused, never a panic; a test indexes what it checked, and its panic is \
+                  its failure"
+    )
+)]
 
 //! The index path technology — a technology of `xmip-core-path`.
 //!
@@ -22,6 +32,7 @@ use stream::Stream;
 use xcore::ScalarValue;
 
 /// The language `index`, splitting fields on one delimiter.
+#[derive(Debug)]
 pub struct IndexLanguage {
     delimiter: char,
 }
@@ -52,42 +63,47 @@ impl PathLanguage for IndexLanguage {
         namespaces: &Namespaces,
     ) -> Result<Box<dyn CompiledExpression>, ContractError> {
         namespaces.unused_by(self.language())?;
-        let (record, field) = record_and_field(expression)?;
+        let (record, record_at, field_at) = record_and_field(expression)?;
         Ok(Box::new(Compiled {
             record,
-            field,
+            record_at,
+            field_at,
             delimiter: self.delimiter,
         }))
     }
 }
 
-/// `record/field` or `field`, both from 1.
-fn record_and_field(expression: &str) -> Result<(usize, usize), ContractError> {
+/// `record/field` or `field`, both from 1: the record as written, and
+/// where the record and the field are, from 0.
+#[expect(
+    clippy::map_err_ignore,
+    reason = "a number that does not parse says nothing the refusal's quoted text does not"
+)]
+fn record_and_field(expression: &str) -> Result<(usize, usize, usize), ContractError> {
     let refuse = || {
         ContractError::new(format!(
             "{expression:?} is not record/field or field, counted from 1"
         ))
     };
-    let (record, field) = match expression.split_once('/') {
+    let (record, field): (usize, &str) = match expression.split_once('/') {
         Some((record, field)) => (record.trim().parse().map_err(|_| refuse())?, field.trim()),
         None => (1, expression.trim()),
     };
     let field: usize = field.parse().map_err(|_| refuse())?;
-    if record == 0 || field == 0 {
-        return Err(refuse());
+    match (record.checked_sub(1), field.checked_sub(1)) {
+        (Some(record_at), Some(field_at)) => Ok((record, record_at, field_at)),
+        _ => Err(refuse()),
     }
-    Ok((record, field))
 }
 
-/// Where each line of `text` is, its line break left out.
-fn line_ranges(text: &str) -> impl Iterator<Item = Range<usize>> + '_ {
-    let mut start = 0;
-    text.split_inclusive('\n').map(move |line| {
-        let begin = start;
-        start += line.len();
-        let body = line.strip_suffix('\n').unwrap_or(line);
-        let body = body.strip_suffix('\r').unwrap_or(body);
-        begin..begin + body.len()
+/// Where each line of `text` is, its line break left out. An offset past
+/// what a `usize` holds, which no text in memory has, ends the lines.
+fn line_ranges(text: &str) -> impl Iterator<Item = Range<usize>> {
+    text.split_inclusive('\n').scan(0_usize, |start, line| {
+        let begin = *start;
+        *start = begin.checked_add(line.len())?;
+        let body = line.trim_suffix('\n').trim_suffix('\r');
+        Some(begin..begin.checked_add(body.len())?)
     })
 }
 
@@ -101,10 +117,12 @@ impl Form for Lines {
     }
 }
 
-/// An index compiled.
+/// An index compiled: the record as written, from 1, and where the record
+/// and the field are, from 0.
 struct Compiled {
     record: usize,
-    field: usize,
+    record_at: usize,
+    field_at: usize,
     delimiter: char,
 }
 
@@ -114,8 +132,9 @@ impl CompiledExpression for Compiled {
         let text = content.text()?;
         Ok(lines
             .0
-            .get(self.record - 1)
-            .and_then(|line| text[line.clone()].split(self.delimiter).nth(self.field - 1))
+            .get(self.record_at)
+            .and_then(|line| text.get(line.clone()))
+            .and_then(|record| record.split(self.delimiter).nth(self.field_at))
             .map(|found| ScalarValue::Text(found.to_string())))
     }
 
@@ -125,14 +144,19 @@ impl CompiledExpression for Compiled {
     fn write(&self, rewriting: &mut Rewriting, value: ScalarValue) -> Result<(), ContractError> {
         let written = lexical(&value, self.delimiter)?;
         let text = rewriting.form_mut::<String>()?;
-        let line = line_ranges(text)
-            .nth(self.record - 1)
-            .ok_or_else(|| ContractError::new(format!("record {} does not exist", self.record)))?;
-        let mut fields: Vec<&str> = text[line.clone()].split(self.delimiter).collect();
-        if fields.len() < self.field {
-            fields.resize(self.field, "");
+        let missing = || ContractError::new(format!("record {} does not exist", self.record));
+        let line = line_ranges(text).nth(self.record_at).ok_or_else(missing)?;
+        let mut fields: Vec<&str> = text
+            .get(line.clone())
+            .ok_or_else(missing)?
+            .split(self.delimiter)
+            .collect();
+        while fields.len() <= self.field_at {
+            fields.push("");
         }
-        fields[self.field - 1] = &written;
+        if let Some(field) = fields.get_mut(self.field_at) {
+            *field = &written;
+        }
         let record = fields.join(self.delimiter.encode_utf8(&mut [0; 4]));
         text.replace_range(line, &record);
         Ok(())
@@ -177,28 +201,28 @@ mod tests {
         let content = Content::of(&orders);
         let read = |p: &str| compiled(p)?.read(&content);
         assert_eq!(
-            read("2").expect("reads"),
+            read("2").expect("the index should read"),
             Some(ScalarValue::Text("customer".into()))
         );
         assert_eq!(
-            read("2/3").expect("reads"),
+            read("2/3").expect("the index should read"),
             Some(ScalarValue::Text("15.00".into()))
         );
         assert_eq!(
-            read("3/2").expect("reads"),
+            read("3/2").expect("the index should read"),
             Some(ScalarValue::Text("PARTY-X".into()))
         );
-        assert_eq!(read("9/1").expect("reads"), None);
-        assert_eq!(read("1/9").expect("reads"), None);
+        assert_eq!(read("9/1").expect("the index should read"), None);
+        assert_eq!(read("1/9").expect("the index should read"), None);
         assert!(read("0/1").is_err());
         assert!(read("a/b").is_err());
         let semicolons = stream("a;b\n");
         assert_eq!(
             IndexLanguage::new(';')
                 .compile("2", &Namespaces::new())
-                .expect("compiles")
+                .expect("the index should compile")
                 .read(&Content::of(&semicolons))
-                .expect("reads"),
+                .expect("the index should read"),
             Some(ScalarValue::Text("b".into()))
         );
     }
@@ -208,15 +232,17 @@ mod tests {
         let mut rewriting = Rewriting::of(&stream(ORDERS), StreamId::new(2));
         let mut write =
             |p: &str, v: ScalarValue| compiled(p).and_then(|c| c.write(&mut rewriting, v));
-        write("2/3", ScalarValue::Decimal(16.5)).expect("writes");
-        write("3/5", ScalarValue::Text("late".into())).expect("appends");
-        write("1/1", ScalarValue::Null).expect("empties");
+        write("2/3", ScalarValue::Decimal(16.5)).expect("the index should write");
+        write("3/5", ScalarValue::Text("late".into()))
+            .expect("a field past the end should be appended");
+        write("1/1", ScalarValue::Null).expect("a Null should empty the field");
         assert!(write("9/1", ScalarValue::Null).is_err());
         assert!(write("1/1", ScalarValue::Text("a,b".into())).is_err());
         assert!(write("1/1", ScalarValue::Binary(vec![1])).is_err());
-        let out = rewriting.finish().expect("finishes");
+        let out = rewriting.finish().expect("the rewriting should finish");
         assert_eq!(out.id(), StreamId::new(2));
-        let text = std::str::from_utf8(out.load().expect("held")).expect("text");
+        let held = out.load().expect("the new Stream should be held");
+        let text = std::str::from_utf8(held).expect("the new Stream should be text");
         assert_eq!(
             text,
             ",customer,total\nA1,EXAMPLE,16.5\r\nA2,PARTY-X,0.99,,late\n"
